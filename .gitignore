@@ -1,0 +1,6 @@
+build/
+*.apk
+*.apk.idsig
+# Signing key: never commit. CI gets it via the DEBUG_KEYSTORE_BASE64 secret.
+debug.keystore
+ci/debug.keystore
