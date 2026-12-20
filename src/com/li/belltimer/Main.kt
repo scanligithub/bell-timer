@@ -9,6 +9,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -38,9 +40,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Toast
 import android.widget.SeekBar
 import android.widget.TextView
-import android.widget.Toast
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.min
@@ -235,10 +237,8 @@ object AlarmScheduler {
         val am = context.getSystemService(AlarmManager::class.java)
         val now = System.currentTimeMillis()
         for (i in points.indices) {
-            for (strike in 0..i) {
-                val at = endAtWall - points[i] * 1000 + strike * 4000L
-                if (at > now) scheduleExact(context, am, at, pendingIntent(context, 1000 + i * 100 + strike))
-            }
+            val at = endAtWall - points[i] * 1000
+            if (at > now) scheduleExact(context, am, at, pendingIntent(context, 1000 + i * 100))
         }
         if (endAtWall > now) scheduleExact(context, am, endAtWall, pendingIntent(context, -1))
         scheduleNextClock(context)
@@ -251,15 +251,13 @@ object AlarmScheduler {
         val endAtWall = prefs.getLong("endAtWall", 0L)
         val points = (prefs.getString("points", "") ?: "")
             .split(",").mapNotNull { it.trim().toLongOrNull() }
-        val done = (prefs.getString("strikeDone", "") ?: "").split(",").toSet()
+        val firedSaved = (prefs.getString("fired", "") ?: "").split(",")
         val now = System.currentTimeMillis()
         var bestAt = Long.MAX_VALUE; var bestCode = Int.MIN_VALUE
         for (i in points.indices) {
-            for (strike in 0..i) {
-                val code = 1000 + i * 100 + strike
-                val at = endAtWall - points[i] * 1000 + strike * 4000L
-                if (at > now && code.toString() !in done && at < bestAt) { bestAt = at; bestCode = code }
-            }
+            val code = 1000 + i * 100
+            val at = endAtWall - points[i] * 1000
+            if (at > now && firedSaved.getOrNull(i) != "1" && at < bestAt) { bestAt = at; bestCode = code }
         }
         if (!prefs.getBoolean("finished", false) && endAtWall > now && endAtWall < bestAt) {
             bestAt = endAtWall; bestCode = -1
@@ -312,31 +310,49 @@ class AlarmReceiver : BroadcastReceiver() {
             code >= 1000 -> code.toString() in done
             else -> true
         }
+        if (code == -1) {
+            // Persist the finished display here too: when the screen is
+            // off the activity listener is detached, and starting the
+            // service below may be blocked, so onFinished() may never
+            // reach the UI. The activity reads this flag on resume.
+            prefs.edit().putBoolean("finished", true)
+                .putBoolean("showFinished", true).commit()
+        }
         if (!already) {
-            if (code == -1) prefs.edit().putBoolean("finished", true).commit()
+            if (code == -1) { /* finished flag already committed above */ }
             else {
-                done.add(code.toString())
-                prefs.edit().putString("strikeDone", done.joinToString(",")).commit()
+                val pointIdx = (code - 1000) / 100
+                for (strike in 0..pointIdx) done.add((1000 + pointIdx * 100 + strike).toString())
+                val firedList = (prefs.getString("fired", "") ?: "").split(",").toMutableList()
+                while (firedList.size <= pointIdx) firedList.add("0")
+                firedList[pointIdx] = "1"
+                prefs.edit().putString("strikeDone", done.joinToString(","))
+                    .putString("fired", firedList.joinToString(",")).commit()
             }
         }
         // Synchronous playback in the receiver (2s strike / 5s final):
         // no thread, no service start dependency.
-        val pm = context.getSystemService(PowerManager::class.java)
-        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BellTimer:alarm")
-        try {
-            wl.setReferenceCounted(false); wl.acquire(60_000)
-            if (!already) {
-                DiagLog.add(context, "开始响铃 code=$code")
-                if (code == -1) BellPlayer.playLongSync(volume)
-                else BellPlayer.playOneSync(volume)
-                DiagLog.add(context, "响铃结束 code=$code")
-            } else DiagLog.add(context, "跳过重复 code=$code")
-        } catch (e: Exception) {
-            DiagLog.add(context, "响铃异常 ${e.message}")
-        } finally {
-            try { wl.release() } catch (_: Exception) {}
-        }
         AlarmScheduler.scheduleNextClock(context)
+        val pendingResult = goAsync()
+        Thread {
+            val pm = context.getSystemService(PowerManager::class.java)
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BellTimer:alarm")
+            try {
+                wl.setReferenceCounted(false); wl.acquire(180_000)
+                if (!already) {
+                    val count = if (code == -1) 0 else (code - 1000) / 100 + 1
+                    DiagLog.add(context, "开始响铃 code=$code strikes=$count")
+                    if (code == -1) BellPlayer.playLongSync(volume)
+                    else BellPlayer.playStrikesSync(count, volume)
+                    DiagLog.add(context, "响铃结束 code=$code")
+                } else DiagLog.add(context, "跳过重复 code=$code")
+            } catch (e: Exception) {
+                DiagLog.add(context, "响铃异常 ${e.message}")
+            } finally {
+                try { wl.release() } catch (_: Exception) {}
+                pendingResult.finish()
+            }
+        }.start()
         val svc = Intent(context, TimerService::class.java).apply {
             action = TimerService.ACTION_RING
             putExtra("index", if (code >= 1000) (code - 1000) / 100 else code)
@@ -415,7 +431,8 @@ class TimerService : Service() {
         endAtWall = System.currentTimeMillis() + totalMs
         running = true
         getSharedPreferences("runstate", MODE_PRIVATE).edit()
-            .remove("finished").remove("lastEvent").remove("strikeDone").remove("log").apply()
+            .remove("finished").remove("showFinished").remove("lastEvent")
+            .remove("strikeDone").remove("log").apply()
         persistState()
         acquireWakeLock(totalMs + 120_000)
         startForeground(NOTIF_ID, buildNotification(totalMs / 1000))
@@ -449,7 +466,12 @@ class TimerService : Service() {
         // erase it. Only the next startTimer() clears it.
         val prefs = getSharedPreferences("runstate", MODE_PRIVATE)
         val log = prefs.getString("log", "") ?: ""
-        prefs.edit().clear().putString("log", log).commit()
+        // Also preserve showFinished: the activity may only come back
+        // after the screen-off finish, and must then display 00:00.
+        // Manual stop clears it explicitly (see stopTimer).
+        val showFinished = prefs.getBoolean("showFinished", false)
+        prefs.edit().clear().putString("log", log)
+            .putBoolean("showFinished", showFinished).commit()
     }
 
     private fun restoreState(): Boolean {
@@ -496,6 +518,8 @@ class TimerService : Service() {
                 running = false
                 handler.removeCallbacks(tickRunnable)
                 cancelAlarms()
+                getSharedPreferences("runstate", MODE_PRIVATE).edit()
+                    .putBoolean("showFinished", true).commit()
                 listener?.onFinished()
                 clearState(); cleanup(); stopSelf()
             }
@@ -506,24 +530,43 @@ class TimerService : Service() {
     }
 
     private fun firePoint(i: Int) {
-        if (i !in pointsSec.indices || fired[i]) return
-        fired[i] = true
-        persistState()
+        if (i !in pointsSec.indices) return
         val prefs = getSharedPreferences("runstate", MODE_PRIVATE)
+        if (prefs.getBoolean("finished", false)) return
         val done = (prefs.getString("strikeDone", "") ?: "")
             .split(",").filter { it.isNotBlank() }.toMutableSet()
-        for (strike in 0..i) done.add((1000 + i * 100 + strike).toString())
-        prefs.edit().putString("strikeDone", done.joinToString(",")).apply()
-        DiagLog.add(this, "服务内响铃 point=$i")
+        val pending = (0..i).filter { (1000 + i * 100 + it).toString() !in done }
+        fired[i] = true
+        persistState()
+        if (pending.isEmpty()) {
+            DiagLog.add(this, "服务跳过已响 point=$i")
+            return
+        }
+        for (strike in pending) done.add((1000 + i * 100 + strike).toString())
+        prefs.edit().putString("strikeDone", done.joinToString(",")).commit()
+        DiagLog.add(this, "服务内响铃 point=$i strikes=${pending.size}")
         acquireWakeLock(120_000)
-        BellPlayer.playStrikes(i + 1, volume)
+        BellPlayer.playStrikes(pending.size, volume)
     }
 
     private fun finishNow() {
         if (!running) return
+        val prefs0 = getSharedPreferences("runstate", MODE_PRIVATE)
+        if (prefs0.getBoolean("finished", false)) {
+            running = false
+            handler.removeCallbacks(tickRunnable)
+            cancelAlarms()
+            listener?.onFinished()
+            clearState(); cleanup(); stopSelf()
+            return
+        }
+        prefs0.edit().putBoolean("finished", true).commit()
+        DiagLog.add(this, "服务结束长响")
         running = false
         handler.removeCallbacks(tickRunnable)
         cancelAlarms()
+        getSharedPreferences("runstate", MODE_PRIVATE).edit()
+            .putBoolean("showFinished", true).commit()
         acquireWakeLock(120_000)
         listener?.onTick(0, totalMs, null, null)
         updateNotification(0, finished = true)
@@ -541,10 +584,20 @@ class TimerService : Service() {
         override fun run() {
             if (!running) return
             val remainingMs = endAtElapsed - SystemClock.elapsedRealtime()
-            if (remainingMs <= 0) { finishNow(); return }
-            for (i in pointsSec.indices) {
-                if (!fired[i] && remainingMs <= pointsSec[i] * 1000) firePoint(i)
+            val prefs = getSharedPreferences("runstate", MODE_PRIVATE)
+            if (prefs.getBoolean("finished", false)) { finishNow(); return }
+            val firedSaved = (prefs.getString("fired", "") ?: "").split(",")
+            for (i in pointsSec.indices) if (firedSaved.getOrNull(i) == "1") fired[i] = true
+            // Finish long ring is the receiver's job; service only falls
+            // back if the receiver somehow never fired 15s past zero.
+            if (remainingMs <= -15_000) { DiagLog.add(this@TimerService, "服务兜底结束"); finishNow(); return }
+            if (remainingMs <= 0) {
+                listener?.onTick(0, totalMs, null, null)
+                handler.postDelayed(this, 500)
+                return
             }
+            // Points ring only via AlarmReceiver; tick only syncs UI state.
+            // (Service-side playback here caused double/miscounted strikes.)
             var nextPoint: Long? = null; var nextCount: Int? = null
             for (i in pointsSec.indices) {
                 if (!fired[i]) { nextPoint = pointsSec[i]; nextCount = i + 1; break }
@@ -565,6 +618,9 @@ class TimerService : Service() {
         handler.removeCallbacks(tickRunnable)
         cancelAlarms()
         clearState()
+        // Manual stop is not a finish: do not leave 00:00 behind.
+        getSharedPreferences("runstate", MODE_PRIVATE).edit()
+            .remove("showFinished").commit()
         BellPlayer.stopAll()
         cleanup()
         if (notifyListener) listener?.onStopped()
@@ -628,7 +684,6 @@ class MainActivity : Activity(), TimerService.Listener {
     private lateinit var addPointBtn: Button
     private lateinit var volumeBar: SeekBar
     private lateinit var volumeText: TextView
-    private lateinit var logText: TextView
     private lateinit var warnBox: LinearLayout
     private lateinit var warnText: TextView
     private val pointRows = mutableListOf<Triple<LinearLayout, EditText, EditText>>()
@@ -645,6 +700,10 @@ class MainActivity : Activity(), TimerService.Listener {
                 setRunningUi(true)
                 val rem = service!!.remainingMs()
                 onTick(rem, service!!.totalMs, null, null)
+            } else if (isShowFinished()) {
+                // Finished while the screen was off / activity detached.
+                setRunningUi(false)
+                showFinishedDisplay()
             }
         }
         override fun onServiceDisconnected(name: ComponentName?) { bound = false; service = null }
@@ -788,11 +847,6 @@ class MainActivity : Activity(), TimerService.Listener {
         root.addView(label("熄屏后将继续倒计时并响铃；通知栏可停止。媒体音量调到静音时将听不到铃声。", 12f).apply {
             setPadding(0, dp(12), 0, 0)
         })
-        root.addView(label("诊断日志（出问题时截图发我）", 13f, TEAL).apply {
-            setPadding(0, dp(16), 0, dp(4))
-        })
-        logText = label("暂无", 12f, MUTED).apply { setBackgroundColor(CARD); setPadding(dp(10), dp(8), dp(10), dp(8)) }
-        root.addView(logText)
 
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(root) })
         renumber()
@@ -870,6 +924,8 @@ class MainActivity : Activity(), TimerService.Listener {
 
     private fun startTimer() {
         if (!saveSettings()) return
+        getSharedPreferences("runstate", MODE_PRIVATE).edit()
+            .remove("showFinished").commit()
         val total = readTotalSec()
         val pts = readPoints(total) ?: return
         // reflect sorted order back into UI rows
@@ -893,6 +949,8 @@ class MainActivity : Activity(), TimerService.Listener {
 
     private fun stopTimer() {
         service?.stopTimer(notifyListener = false)
+        getSharedPreferences("runstate", MODE_PRIVATE).edit()
+            .remove("showFinished").commit()
         if (bound) { try { unbindService(connection) } catch (_: Exception) {}; bound = false }
         setRunningUi(false)
         updateIdleDisplay()
@@ -910,7 +968,18 @@ class MainActivity : Activity(), TimerService.Listener {
         renumber()
     }
 
+    private fun isShowFinished(): Boolean =
+        getSharedPreferences("runstate", MODE_PRIVATE)
+            .getBoolean("showFinished", false)
+
+    private fun showFinishedDisplay() {
+        timeText.text = "00:00"
+        ring.progress = 0f
+        statusText.text = "倒计时结束"
+    }
+
     private fun updateIdleDisplay() {
+        if (isShowFinished()) { showFinishedDisplay(); return }
         val total = readTotalSec()
         timeText.text = if (total > 0) fmt(total) else "00:00"
         ring.progress = 1f
@@ -930,8 +999,7 @@ class MainActivity : Activity(), TimerService.Listener {
     override fun onFinished() {
         if (bound) { try { unbindService(connection) } catch (_: Exception) {}; bound = false }
         setRunningUi(false)
-        updateIdleDisplay()
-        statusText.text = "倒计时结束"
+        showFinishedDisplay()
     }
 
     override fun onStopped() {
@@ -996,8 +1064,12 @@ class MainActivity : Activity(), TimerService.Listener {
     override fun onResume() {
         super.onResume()
         refreshWarnings()
-        val log = getSharedPreferences("runstate", MODE_PRIVATE).getString("log", "") ?: ""
-        logText.text = if (log.isBlank()) "暂无" else log
+        // Activity `running` may still be true if the finish happened
+        // while detached; the persisted flag is the source of truth.
+        if (isShowFinished() && service?.running != true) {
+            setRunningUi(false)
+            showFinishedDisplay()
+        }
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
